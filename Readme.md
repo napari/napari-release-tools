@@ -9,7 +9,6 @@ The tools are using following environment variables for configuration:
 * `GH` - point to github server, default to `github.com`
 * `GH_USER` - name of organization that holds the repositories, default to `napari`
 * `GH_REPO` - main repository, default to `napari`
-* `GH_DOCS_REPO` - docs repository, default to `docs`
 * `GH_TOKEN` token to authorize with github. Need to be provided by user.
 
 
@@ -17,7 +16,7 @@ The tools are using following environment variables for configuration:
 
 ### `generate_release_notes.py`
 
-This tool generates release notes for a new release. It uses github API to get list of merged PRs tagged with given milestone since last release. Uses `name_correction.yml` to provide proper user name in the release notes.
+This tool generates release notes for a new release. It uses github API to get list of merged PRs tagged with given milestone since last release. PRs from all repos listed in the `RELEASE_REPOS` whitelist in the script are included. Uses `name_correction.yml` to provide proper user name in the release notes.
 
 ### `cherry_pick_process.py`
 
