@@ -36,6 +36,9 @@ For example:
 uv run generate_release_notes.py 0.7.1 --target-directory=../napari-docs/docs/release/
 ```
 
+The script collects pull requests from all repositories listed in the
+`RELEASE_REPOS` whitelist.
+
 To substitute GitHub handles for author names, use the `--correction-file` option:
 ```
 uv run generate_release_notes.py <milestone> --target-directory=/path/to/docs/release/ --correction-file /path/to/name_corrections.yaml
@@ -63,7 +66,6 @@ Even if we use `filesystem` backend for cache, it still uses sqlite database und
 Hoever, when using `uv` it works and speeds up the execution significantly, so we recommend using `uv` for running this script.
 
 
-
 References:
 - https://github.com/scikit-image/scikit-image/blob/main/tools/generate_release_notes.py
 - https://github.com/scikit-image/scikit-image/issues/3404
@@ -71,6 +73,7 @@ References:
 """
 
 import argparse
+import functools
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -79,14 +82,13 @@ from pathlib import Path
 from typing import NamedTuple
 
 from github.PullRequest import PullRequest
+from packaging.version import InvalidVersion
 from packaging.version import parse as parse_version
 from tqdm import tqdm
 
 from release_utils import (
     BOT_LIST,
     GH,
-    GH_DOCS_REPO,
-    GH_REPO,
     GH_USER,
     REPO_DIR_NAME,
     get_correction_dict,
@@ -98,6 +100,19 @@ from release_utils import (
 )
 
 LOCAL_DIR = Path(__file__).parent
+
+# repos in the napari org included in the release notes
+MAIN_REPO = 'napari'
+RELEASE_REPOS = (
+    MAIN_REPO,
+    'docs',
+    'packaging',
+    'npe2',
+    'bermuda',
+    'napari-resources',
+)
+OTHER_SECTION = 'Other Pull Requests'
+AUTOMATED_SECTION = 'Automated'
 
 PR_REGEXP = re.compile(r'(?P<user>[\w-]+)/(?P<repo>[\w-]+)#(?P<pr>\d+)')
 
@@ -168,9 +183,9 @@ parser.add_argument(
 args = parser.parse_args()
 
 
-version = parse_version(args.tag)
+VERSION = parse_version(args.tag)
 
-args.milestone = version.base_version
+args.milestone = VERSION.base_version
 
 if not args.no_cache:
     setup_cache()
@@ -194,12 +209,11 @@ def add_to_users(users_dkt, new_user):
         users_dkt[new_user.login] = new_user.name
 
 
-authors = set()
-committers = set()
-docs_authors = set()
-docs_committers = set()
-reviewers = set()
-docs_reviewers = set()
+contributors: dict[str, dict[str, set[str]]] = {
+    repo: {'authors': set(), 'committers': set(), 'reviewers': set()}
+    for repo in RELEASE_REPOS
+}
+
 users = {}
 
 non_merged_pr = []
@@ -216,9 +230,9 @@ highlights: dict[str, dict[PRInfo, dict[str, str]]] = {
     'Deprecations': {},
     'Build Tools': {},
     'Documentation': {},
+    OTHER_SECTION: {},
+    AUTOMATED_SECTION: {},
 }
-
-other_pull_requests: dict[PRInfo, dict[str, str]] = {}
 
 label_to_section = {
     'bug': 'Bug Fixes',
@@ -238,6 +252,22 @@ label_to_section = {
 section_to_label: dict[str, list[str]] = {}
 for label, section in label_to_section.items():
     section_to_label.setdefault(section, []).append(label)
+
+
+# label -> section mapping for PRs of each repo. The 'None' key is the
+# fallback section for PRs without any of the listed labels.
+default_label_to_section = {
+    **label_to_section,
+    None: OTHER_SECTION,
+}
+repo_label_to_section = {
+    repo: default_label_to_section for repo in RELEASE_REPOS
+}
+repo_label_to_section['docs'] = {
+    'highlight': 'Highlights',
+    'maintenance': OTHER_SECTION,
+    None: 'Documentation',
+}
 
 
 def _check_if_closed_but_not_merged(pull: PullRequest) -> bool:
@@ -262,135 +292,138 @@ def _check_if_closed_but_not_merged(pull: PullRequest) -> bool:
     return False
 
 
-def parse_pull(pull_number: int, user_name: str, repo_name: str) -> None:
-    repo_ = get_repo(user_name, repo_name)
-    pull = repo_.get_pull(pull_number)
+def parse_pull(repo_name: str, pull: PullRequest) -> None:
+    repo_contributors = contributors.setdefault(
+        repo_name,
+        {'authors': set(), 'committers': set(), 'reviewers': set()},
+    )
 
     if _check_if_closed_but_not_merged(pull):
         return
 
-    if pull.merged_by is not None:
-        add_to_users(users, pull.merged_by)
-        committers.add(pull.merged_by.login)
-    if pull.user is not None:
-        add_to_users(users, pull.user)
-        authors.add(pull.user.login)
-
-    summary = pull.title
-
-    for review in pull.get_reviews():
-        if review.user is not None:
-            add_to_users(users, review.user)
-            reviewers.add(review.user.login)
-    assigned_to_section = False
-    pr_labels = {label.name.lower() for label in pull.labels}
-    for label_name, section in label_to_section.items():
-        if label_name in pr_labels:
-            highlights[section][PRInfo(user_name, repo_name, pull_number)] = {
-                'summary': summary,
-                'repo': repo_name,
-            }
-            assigned_to_section = True
-
-    if not assigned_to_section:
-        other_pull_requests[PRInfo(user_name, repo_name, pull_number)] = {
-            'summary': summary,
-            'repo': repo_name,
-        }
-
-
-def parse_docs_pull(pull_number: int, user_name: str, repo_name: str) -> None:
-    repo_ = get_repo(user_name, repo_name)
-    pull = repo_.get_pull(pull_number)
-
-    if _check_if_closed_but_not_merged(pull):
+    if pull.user is None or pull.user.login in BOT_LIST:
+        # pull requests opened by bots are hidden in a collapsed section.
+        highlights[AUTOMATED_SECTION][
+            PRInfo(user=GH_USER, repo=repo_name, pr=pull.number)
+        ] = {'summary': pull.title, 'repo': repo_name}
         return
 
     if pull.merged_by is not None:
         add_to_users(users, pull.merged_by)
-        docs_committers.add(pull.merged_by.login)
+        repo_contributors['committers'].add(pull.merged_by.login)
     if pull.user is not None:
         add_to_users(users, pull.user)
-        docs_authors.add(pull.user.login)
+        repo_contributors['authors'].add(pull.user.login)
 
     for review in pull.get_reviews():
         if review.user is not None:
             add_to_users(users, review.user)
-            docs_reviewers.add(review.user.login)
+            repo_contributors['reviewers'].add(review.user.login)
 
+    # put the PR in the correct section based on label
     pr_labels = {label.name.lower() for label in pull.labels}
-    summary = pull.title
-    if 'highlight' in pr_labels:
-        highlights['Highlights'][PRInfo(user_name, repo_name, pull.number)] = {
-            'summary': summary,
-            'repo': GH_DOCS_REPO,
-        }
-    if 'maintenance' in pr_labels:
-        other_pull_requests[PRInfo(user_name, repo_name, pull.number)] = {
-            'summary': summary,
-            'repo': GH_DOCS_REPO,
-        }
-    else:
-        highlights['Documentation'][
-            PRInfo(user_name, repo_name, pull.number)
-        ] = {
-            'summary': summary,
-            'repo': GH_DOCS_REPO,
-        }
+    label_map = repo_label_to_section.get(repo_name, default_label_to_section)
+    sections = {
+        section for label, section in label_map.items() if label in pr_labels
+    }
+    if not sections:
+        sections.add(label_map[None])
+
+    for section in sections:
+        highlights.setdefault(section, {})[
+            PRInfo(user=GH_USER, repo=repo_name, pr=pull.number)
+        ] = {'summary': pull.title, 'repo': repo_name}
 
 
-pulls_to_parse = [
-    (x.number, GH_USER, GH_REPO)
-    for x in iter_pull_request(f'milestone:{args.milestone} {args.merged}')
-]
+def check_milestones() -> None:
+    """Warn about PRs milestoned for a version later than the released one."""
+    later_merged = []
+    later_closed = []
+    for repo in RELEASE_REPOS:
+        for milestone in get_repo(GH_USER, repo).get_milestones(state='all'):
+            try:
+                milestone_version = parse_version(milestone.title).release
+            except InvalidVersion:
+                continue
+            if milestone_version <= VERSION.release:
+                continue
+
+            for pull in iter_pull_request(
+                f'milestone:"{milestone.title}" is:merged', repo=repo
+            ):
+                later_merged.append(
+                    f'{GH_USER}/{repo}#{pull.number} - {pull.title} '
+                    f'{pull.html_url} (milestone: {milestone.title})'
+                )
+            for pull in iter_pull_request(
+                f'milestone:"{milestone.title}" is:closed is:unmerged',
+                repo=repo,
+            ):
+                later_closed.append(
+                    f'{GH_USER}/{repo}#{pull.number} - {pull.title} '
+                    f'{pull.html_url} (milestone: {milestone.title})'
+                )
+
+    if later_merged:
+        print('#' * 50, file=sys.stderr)
+        print(
+            f'There are {len(later_merged)} PRs already merged with a milestone '
+            f'later than {args.milestone}:',
+            file=sys.stderr,
+        )
+        print('\n'.join(later_merged), file=sys.stderr)
+    if later_closed:
+        print('#' * 50, file=sys.stderr)
+        print(
+            f'There are {len(later_closed)} closed (not merged) PRs with a '
+            f'milestone later than {args.milestone}:',
+            file=sys.stderr,
+        )
+        print('\n'.join(later_closed), file=sys.stderr)
+
+
+pulls_to_parse = list(
+    iter_pull_request(
+        f'milestone:{args.milestone} {args.merged}', repo=MAIN_REPO
+    )
+)
+
+
+pulls_by_repo: dict[str, list[PullRequest]] = {MAIN_REPO: pulls_to_parse}
+for repo in RELEASE_REPOS[1:]:
+    pulls_by_repo[repo] = list(
+        iter_pull_request(
+            f'milestone:{args.milestone} {args.merged}', repo=repo
+        )
+    )
 
 if args.with_pr is not None:
     for pr_num in args.with_pr:
         if isinstance(pr_num, int):
-            pulls_to_parse.append((pr_num, GH_USER, GH_REPO))
+            repo_name, pr_number = MAIN_REPO, pr_num
         else:
-            r = get_repo(pr_num.user, pr_num.repo)
-            pulls_to_parse.append((pr_num.pr, pr_num.user, pr_num.repo))
-
-doc_pulls = list(
-    iter_pull_request(
-        f'milestone:{args.milestone} {args.merged}', repo=GH_DOCS_REPO
-    )
-)
-
-with ThreadPoolExecutor(max_workers=10) as executor:
-    list(
-        tqdm(
-            executor.map(lambda x: parse_pull(*x), pulls_to_parse),
-            desc='napari/napari parse',
-            total=len(pulls_to_parse),
+            repo_name, pr_number = pr_num.repo, pr_num.pr
+        pulls_by_repo.setdefault(repo_name, []).append(
+            get_repo(GH_USER, repo_name).get_pull(pr_number)
         )
-    )
 
-with ThreadPoolExecutor(max_workers=10) as executor:
-    list(
-        tqdm(
-            executor.map(
-                lambda x: parse_docs_pull(*x),
-                [(pull.number, GH_USER, GH_DOCS_REPO) for pull in doc_pulls],
-            ),
-            desc='napari/docs parse',
-            total=len(doc_pulls),
+for repo_name, pulls in pulls_by_repo.items():
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        list(
+            tqdm(
+                executor.map(functools.partial(parse_pull, repo_name), pulls),
+                desc=f'{GH_USER}/{repo_name} parse',
+                total=len(pulls),
+            )
         )
-    )
 
-
-# add Other PRs to the ordered dict to make doc generation easier.
-highlights['Other Pull Requests'] = other_pull_requests
+check_milestones()
 
 
 # remove these bots.
-committers -= BOT_LIST
-authors -= BOT_LIST
-docs_committers -= BOT_LIST
-docs_authors -= BOT_LIST
-reviewers -= BOT_LIST
-docs_reviewers -= BOT_LIST
+for repo_contributors in contributors.values():
+    for members in repo_contributors.values():
+        members -= BOT_LIST
 
 GITHUB_PR_LINK_PATTERN = re.compile(
     GH + r'/(?P<owner>[\w-]+)/(?P<repo>[\w-]+)/pull/(?P<number>\d+)'
@@ -445,9 +478,9 @@ if not notes_dir.glob('*.md'):
 milestone_obj = get_milestone(args.milestone)
 
 # prerelease includes alpha and rc versions
-if version.is_prerelease:
+if VERSION.is_prerelease:
     print(
-        f'⚠️ *Note: these release notes are still in draft while {version} is in prerelease testing.* ⚠️',
+        f'⚠️ *Note: these release notes are still in draft while {VERSION} is in prerelease testing.* ⚠️',
         file=file_handle,
     )
 print('', file=file_handle)
@@ -507,6 +540,8 @@ effver_info = f"""napari follows [EffVer (Intended Effort Versioning)](https://e
 
 mentioned_pr_outside_sections = []
 
+automated_prs = highlights.pop(AUTOMATED_SECTION, {})
+
 print(effver_info, file=file_handle)
 
 for section, pull_request_dicts in highlights.items():
@@ -547,7 +582,7 @@ for section, pull_request_dicts in highlights.items():
         ):
             continue
         repo_str = pull_request_info['repo']
-        repo_prefix = repo_str if repo_str != 'napari' else ''
+        repo_prefix = repo_str if repo_str != MAIN_REPO else ''
         print(
             f'- {pull_request_info["summary"]} ([{repo_prefix}#{pr_info.pr}]'
             f'(https://{GH}/{GH_USER}/{repo_str}/pull/{pr_info.pr}))',
@@ -555,20 +590,38 @@ for section, pull_request_dicts in highlights.items():
         )
     print('', file=file_handle)
 
+if automated_prs:
+    print(f'## {AUTOMATED_SECTION}\n', file=file_handle)
+    summary = (
+        f'{len(automated_prs)} automated pull requests'
+        if len(automated_prs) > 1
+        else 'one automated pull request'
+    )
+    print(
+        f'<details>\n<summary>{summary}</summary>\n',
+        file=file_handle,
+    )
+    for pr_info, pull_request_info in sorted(
+        automated_prs.items(), key=lambda x: x[0]
+    ):
+        repo_str = pull_request_info['repo']
+        repo_prefix = repo_str if repo_str != MAIN_REPO else ''
+        print(
+            f'- {pull_request_info["summary"]} ([{repo_prefix}#{pr_info.pr}]'
+            f'(https://{GH}/{GH_USER}/{repo_str}/pull/{pr_info.pr}))',
+            file=file_handle,
+        )
+    print('\n</details>\n', file=file_handle)
 
-contributors = {
-    'authors': (authors | docs_authors, old_contributors),
-    'reviewers': (reviewers | docs_reviewers, old_reviewers),
-}
 
-# ignore committers
-# contributors['committers'] = committers
-
-for section_name, (
-    contributor_set,
-    old_contributor_set,
-) in contributors.items():
+for section_name, old_contributor_set in (
+    ('authors', old_contributors),
+    ('reviewers', old_reviewers),
+):
     print('', file=file_handle)
+    contributor_set = set()
+    for repo in RELEASE_REPOS:
+        contributor_set |= contributors[repo][section_name]
     if None in contributor_set:
         contributor_set.remove(None)
     committer_str = (
@@ -581,25 +634,24 @@ for section_name, (
     print('', file=file_handle)
 
     for c in sorted(contributor_set, key=lambda x: users[x].lower()):
-        if c in authors and c in docs_authors:
-            first_repo_name = GH_REPO
-            second_repo_str = (
-                f' ([docs](https://{GH}/{GH_USER}/'
-                f'{GH_DOCS_REPO}/commits?author={c})) '
-            )
-        elif c in authors:
-            first_repo_name = GH_REPO
-            second_repo_str = ''
-        else:  # docs only
-            first_repo_name = GH_DOCS_REPO
-            second_repo_str = ''
+        contributed_to = [
+            repo
+            for repo in RELEASE_REPOS
+            if c in contributors[repo][section_name]
+        ]
+        first_repo_name = contributed_to[0]
+        other_repo_links = ''.join(
+            f' ([{repo.removeprefix("napari-")}]'
+            f'(https://{GH}/{GH_USER}/{repo}/commits?author={c}))'
+            for repo in contributed_to[1:]
+        )
 
         first = ' +' if c not in old_contributor_set else ''
         commit_link = (
             f'https://{GH}/{GH_USER}/{first_repo_name}/commits?author={c}'
         )
         print(
-            f'- [{users[c]}]({commit_link}){second_repo_str} - @{c}{first}',
+            f'- [{users[c]}]({commit_link}){other_repo_links} - @{c}{first}',
             file=file_handle,
         )
 

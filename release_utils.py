@@ -68,7 +68,6 @@ REPO_DIR_NAME = 'project_repo'
 GH = os.environ.get('GH', 'github.com')
 GH_USER = os.environ.get('GH_USER', 'napari')
 GH_REPO = os.environ.get('GH_REPO', 'napari')
-GH_DOCS_REPO = os.environ.get('GH_REPO', 'docs')
 GH_TOKEN = os.environ.get('GH_TOKEN')
 
 _thread_local = threading.local()
@@ -160,11 +159,6 @@ def get_split_date(previous_release, rev='main'):
 def iter_pull_request(additional_query, user=GH_USER, repo=GH_REPO):
     iterable = get_github().search_issues(
         f'repo:{user}/{repo} is:pr sort:created-asc {additional_query}'
-    )
-    print(
-        f'Found {iterable.totalCount} pull requests on query: {additional_query}'
-        f' for repo {user}/{repo}',
-        file=sys.stderr,
     )
     from concurrent.futures import ThreadPoolExecutor
 
